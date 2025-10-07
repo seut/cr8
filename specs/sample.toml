@@ -40,5 +40,11 @@ bulk_args = [["AE"], ["AF"]]
 statement = 'select 10'
 min_version = '20.80.2'
 
+[[queries]]
+endpoint = '/index.html'
+port = 8080
+iterations = 10
+concurrency = 1
+
 [teardown]
 statements = ["drop table countries"]

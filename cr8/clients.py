@@ -1,15 +1,16 @@
+import calendar
+import contextlib
+import itertools
 import json
+import time
+import types
+from datetime import datetime, date
+from decimal import Decimal
+from typing import List, Union, Iterable, Dict, Optional, Any
+from urllib.parse import urlparse, parse_qs, urlunparse
 
 import aiohttp
-import itertools
-import calendar
-import types
-import time
-import contextlib
-from urllib.parse import urlparse, parse_qs, urlunparse
-from datetime import datetime, date
-from typing import List, Union, Iterable, Dict, Optional, Any
-from decimal import Decimal
+
 from cr8.aio import asyncio  # import via aio for uvloop setup
 
 try:
@@ -102,6 +103,21 @@ async def _exec(session, url, data):
             raise SqlException(
                 r['error']['message'] + ' occurred using: ' + str(data))
         return r
+
+async def _exec_get(session, url):
+    async with session.get(url,
+                            headers=HTTP_DEFAULT_HDRS,
+                            timeout=None) as resp:
+        if resp.status == 401:
+            t = await resp.text()
+            raise SqlException(t)
+        r = await resp.text()
+        trace_cfg = resp._traces.pop()
+        duration = trace_cfg._trace_config_ctx.elapsed
+        if 'error' in r:
+            raise SqlException(
+                'Error occurred: ' + r)
+        return {'payload':r, 'duration':duration}
 
 
 def _plain_or_callable(obj):
@@ -297,20 +313,25 @@ class AsyncpgClient:
 
 
 def _append_sql(host: str) -> str:
-    """ Append `/_sql` to the host, dropping any query parameters.
+    """ Append `/_sql` to the host, dropping any query parameters."""
+    return _append_endpoint(host, '_sql')
 
-    >>> _append_sql('http://n1:4200')
-    'http://n1:4200/_sql'
 
-    >>> _append_sql('https://n1:4200/?verify_ssl=false')
-    'https://n1:4200/_sql'
+def _append_endpoint(host: str, endpoint: str) -> str:
+    """ Append the given endpoint to the host, dropping any query parameters.
 
-    >>> _append_sql('https://crate@n1:4200/?verify_ssl=false')
-    'https://crate@n1:4200/_sql'
+    >>> _append_endpoint('http://n1:4200', 'foo')
+    'http://n1:4200/foo'
+
+    >>> _append_endpoint('https://n1:4200/?verify_ssl=false', 'foo')
+    'https://n1:4200/foo'
+
+    >>> _append_endpoint('https://crate@n1:4200/?verify_ssl=false', 'foo')
+    'https://crate@n1:4200/foo'
 
     """
     p = list(urlparse(host))
-    p[2] = '_sql'
+    p[2] = endpoint
     p[3] = None
     p[4] = None
     return urlunparse(tuple(p))
@@ -322,11 +343,12 @@ class HttpClient:
                  conn_pool_limit=25,
                  session_settings: Optional[Dict[str, Any]] = None):
         self.hosts = hosts
-        self.urls = itertools.cycle(list(map(_append_sql, hosts)))
+        self.urls = itertools.cycle(list(hosts))
         self.conn_pool_limit = conn_pool_limit
         self.is_cratedb = True
         self._pools: Dict[str, asyncio.Queue] = {}
         self.session_settings = session_settings or {}
+
 
     @contextlib.asynccontextmanager
     async def _session(self, url):
@@ -340,7 +362,19 @@ class HttpClient:
             }
             for n in range(0, self.conn_pool_limit):
                 tcp_connector = aiohttp.TCPConnector(**_connector_params)
-                session = aiohttp.ClientSession(connector=tcp_connector)
+
+                async def on_request_start(session, trace_config_ctx, params):
+                    trace_config_ctx.start = asyncio.get_event_loop().time()
+
+                async def on_request_end(session, trace_config_ctx, params):
+                    elapsed = asyncio.get_event_loop().time() - trace_config_ctx.start
+                    trace_config_ctx.elapsed = elapsed
+
+                trace_config = aiohttp.TraceConfig()
+                trace_config.on_request_start.append(on_request_start)
+                trace_config.on_request_end.append(on_request_end)
+
+                session = aiohttp.ClientSession(connector=tcp_connector, trace_configs=[trace_config])
                 for setting, value in self.session_settings.items():
                     payload = {'stmt': f'set {setting}={value}'}
                     await _exec(
@@ -360,7 +394,7 @@ class HttpClient:
         payload = {'stmt': _plain_or_callable(stmt)}
         if args:
             payload['args'] = _plain_or_callable(args)
-        url = next(self.urls)
+        url = _append_sql(next(self.urls))
         async with self._session(url) as session:
             result = await _exec(
                 session,
@@ -374,9 +408,23 @@ class HttpClient:
             stmt=_plain_or_callable(stmt),
             bulk_args=_plain_or_callable(bulk_args)
         ), cls=CrateJsonEncoder)
-        url = next(self.urls)
+        url = _append_sql(next(self.urls))
         async with self._session(url) as session:
             result = await _exec(session, url, data)
+        return result
+
+    async def execute_endpoint(self, endpoint, args=None):
+        host = next(self.urls)
+        if args and len(args) > 0:
+            port = args[0]
+            p = urlparse(host)
+            host = p._replace(netloc=p.hostname+':'+str(port)).geturl()
+        url = _append_endpoint(host, endpoint)
+        async with self._session(url) as session:
+            result = await _exec_get(
+                session,
+                url
+            )
         return result
 
     async def get_server_version(self):

@@ -77,13 +77,17 @@ class Runner:
         statements = itertools.repeat((stmt, args or ()), num_warmup)
         aio.run_many(self.client.execute, statements, concurrency, num_items=num_warmup)
 
-    def run(self, stmt, *, iterations=None, duration=None, args=None, bulk_args=None):
-        if bulk_args:
-            args = bulk_args
-            f = self.client.execute_many
+    def run(self, stmt, endpoint, *, iterations=None, duration=None, args=None, bulk_args=None):
+        if endpoint:
+            f = self.client.execute_endpoint
+            statements = _generate_statements(endpoint, args, iterations, duration)
         else:
-            f = self.client.execute
-        statements = _generate_statements(stmt, args, iterations, duration)
+            if bulk_args:
+                args = bulk_args
+                f = self.client.execute_many
+            else:
+                f = self.client.execute
+            statements = _generate_statements(stmt, args, iterations, duration)
         return run_and_measure(
             f, statements, self.concurrency, iterations, sampler=self.sampler)
 

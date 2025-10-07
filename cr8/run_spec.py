@@ -181,13 +181,21 @@ class Executor:
 
     def run_queries(self, queries: Iterable[dict], meta=None, session_settings=None):
         for query in queries:
-            stmt = query['statement']
+            stmt = query.get('statement')
+            endpoint = query.get('endpoint')
+            port = query.get('port')
+            if stmt is not None and endpoint is not None:
+                raise ValueError("Must only define 'statement' OR 'endpoint', but not both")
+            elif stmt is None and endpoint is None:
+                raise ValueError("Must either define 'statement' or 'endpoint', none found")
             iterations = query.get('iterations', 1)
             warmup = query.get('warmup', 0)
             duration = query.get('duration')
             name = query.get('name')
             concurrency = query.get('concurrency', 1)
             args = query.get('args')
+            if endpoint is not None and port:
+                args = [port]
             bulk_args = query.get('bulk_args')
             _min_version = query.get('min_version')
             min_version = _min_version and parse_version(_min_version)
@@ -209,6 +217,7 @@ class Executor:
                     runner.warmup(stmt, warmup, concurrency, args)
                 timed_stats = runner.run(
                     stmt,
+                    endpoint,
                     iterations=iterations,
                     duration=duration,
                     args=args,
